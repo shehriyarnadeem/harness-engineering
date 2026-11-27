@@ -60,7 +60,7 @@ export type EventInput =
 export type AgentEvent = EventInput & { id: string; ts: number };
 
 // What harness code calls to push an event onto the stream.
-export type Emit = (event: EventInput) => void;
+export type Emit = (event: EventInput) => void | Promise<void>;
 
 // Messages the browser sends back to the server (over the same socket).
 // `mode` picks the runtime: the single-agent loop (default) or the supervisor.

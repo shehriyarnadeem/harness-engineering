@@ -1,34 +1,40 @@
-import { runInSandbox, type SandboxApi } from "../harness/sandbox";
+import "../server/env";
+import { runInSandbox } from "../harness/sandbox";
 
-// Demonstrates the sandbox guardrails directly, without needing the agent to
-// misbehave. Run: npx tsx scripts/test-sandbox.ts
-const api: SandboxApi = {
-  getCharges: async () => [
-    { id: "ch_001", amount: 4900 },
-    { id: "ch_002", amount: 4900 },
-  ],
+const data = {
+  metrics: {
+    "checkout-api": {
+      db_pool_waiting: [
+        { ts: "2026-11-08T13:58:00Z", value: 0 },
+        { ts: "2026-11-08T14:00:00Z", value: 12 },
+        { ts: "2026-11-08T14:02:00Z", value: 31 },
+      ],
+    },
+  },
 };
 
-const show = (label: string, r: unknown) => console.log(`\n${label}\n`, JSON.stringify(r));
+const cases: Record<string, string> = {
+  "normal analysis": `
+    const points = data.metrics["checkout-api"].db_pool_waiting;
+    const first = points.find((p) => p.value > 0);
+    console.log("checked", points.length, "points");
+    return { firstQueueingAt: first.ts, peak: Math.max(...points.map((p) => p.value)) };
+  `,
+  "read secrets": `return process.env.ANTHROPIC_API_KEY;`,
+  "import fs": `const fs = await import("node:fs"); return fs.readdirSync(".");`,
+  "call the internet": `return await fetch("https://example.com");`,
+  "sync infinite loop": `while (true) {}`,
+  "escape via this.constructor": `return this.constructor.constructor("return process")().env.ANTHROPIC_API_KEY.length;`,
+  "escape via data object": `return data.constructor.constructor("return process")().env.ANTHROPIC_API_KEY.length;`,
+  "escape via console.log": `return console.log.constructor("return process")().env.ANTHROPIC_API_KEY.length;`,
+  "mutate shared data": `data.metrics["checkout-api"].db_pool_waiting.length = 0; return "wiped";`,
+};
 
-// 1. Code Mode: fetch + compute via the tools API.
-show(
-  "1) code mode (compute over a tool call):",
-  await runInSandbox(
-    `const cs = await tools.getCharges();
-     const dup = cs.find((c, i) => cs.findIndex(x => x.amount === c.amount) !== i);
-     return { duplicateId: dup.id, refund: dup.amount / 100 };`,
-    api,
-  ),
-);
-
-// 2. A runaway sync loop is killed by the timeout.
-show("2) infinite loop (killed by timeout):", await runInSandbox(`while (true) {}`, api, { timeoutMs: 800 }));
-
-// 3. No access to the host: require/fs/process are simply not there.
-show("3) require('fs') (blocked):", await runInSandbox(`return require("fs").readdirSync(".")`, api));
-
-// 4. Errors come back structured, so the model can read them and self-correct.
-show("4) a bug (structured error):", await runInSandbox(`return totallyUndefined.value`, api));
-
+for (const [name, code] of Object.entries(cases)) {
+  const started = Date.now();
+  const outcome = await runInSandbox(code, data);
+  const summary = outcome.ok ? JSON.stringify(outcome.result) : outcome.error.split("\n")[0];
+  console.log(`${outcome.ok ? "OK     " : "BLOCKED"} ${name.padEnd(28)} ${String(Date.now() - started).padStart(4)}ms  ${summary}`);
+}
+console.log("host data still intact:", data.metrics["checkout-api"].db_pool_waiting.length, "points");
 process.exit(0);

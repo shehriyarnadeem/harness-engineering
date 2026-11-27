@@ -1,60 +1,54 @@
 import vm from "node:vm";
 
-// The harness is the security boundary. When the agent writes code (Code Mode),
-// it runs HERE — never with raw access to the process.
-//
-// This is `node:vm`, which is deliberately minimal:
-//   · the context has NO `require`, `process`, `fs`, `fetch`, ... — only what we
-//     hand in (a small `tools` API + `console.log`)
-//   · the `timeout` option kills runaway SYNCHRONOUS code (e.g. `while(true){}`)
-//
-// Be honest about the limit: `vm` is NOT a true security sandbox, and its
-// timeout can't interrupt async code. That's exactly why production systems run
-// untrusted code in a hosted sandbox (e2b, Cloudflare's Sandbox SDK, Fly,
-// Vercel, Daytona). The harness's job is to MEDIATE the boundary; the strength
-// of the boundary is a deployment choice.
-
 export type SandboxResult =
   | { ok: true; result: unknown; logs: string[] }
   | { ok: false; error: string; logs: string[] };
 
-export type SandboxApi = Record<string, (...args: any[]) => unknown>;
+const TIMEOUT_MS = 2000;
 
-export async function runInSandbox(
-  code: string,
-  api: SandboxApi,
-  opts: { timeoutMs?: number } = {},
-): Promise<SandboxResult> {
-  const timeoutMs = opts.timeoutMs ?? 2000;
-  const logs: string[] = [];
-
-  // The ENTIRE global the code can see. Frozen so the code can't add to it.
-  const context = vm.createContext({
-    tools: api,
-    console: { log: (...args: unknown[]) => logs.push(args.map(String).join(" ")) },
-  });
-
-  // Run the model's code as the body of an async function so it can `await`
-  // tool calls and `return` a result.
-  const wrapped = `(async () => { ${code} })()`;
+// Run model-written code against a read-only snapshot of data.
+// Only PLAIN DATA crosses into the box: no functions or objects from our process, so no door back out.
+export async function runInSandbox(code: string, data: unknown): Promise<SandboxResult> {
+  // A null-prototype global: `this.constructor` can't lead back to our process.
+  const context = vm.createContext(Object.create(null));
 
   try {
-    // `timeout` bounds the SYNCHRONOUS portion (a sync infinite loop dies here).
-    const pending = vm.runInContext(wrapped, context, { timeout: timeoutMs }) as Promise<unknown>;
-    // Backstop for async hangs. (vm can't actually KILL the leaked async work —
-    // a real isolate can. We surface a clean error to the model regardless.)
-    const result = await withTimeout(pending, timeoutMs);
-    return { ok: true, result, logs };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err), logs };
+    // Build everything INSIDE the box: the data (parsed from a JSON string) and a console that collects logs.
+    vm.runInContext(
+      `globalThis.data = JSON.parse(${JSON.stringify(JSON.stringify(data))});
+       globalThis.__logs = [];
+       globalThis.console = { log: (...args) => __logs.push(args.map(String).join(" ")) };`,
+      context,
+    );
+
+    // `timeout` stops runaway SYNCHRONOUS code, like while(true){}.
+    const running = vm.runInContext(`(async () => { ${code} })()`, context, {
+      timeout: TIMEOUT_MS,
+    }) as Promise<unknown>;
+    const result = await withTimeout(running, TIMEOUT_MS);
+
+    return { ok: true, result: JSON.parse(JSON.stringify(result ?? null)), logs: readLogs(context) };
+  } catch (error) {
+    return { ok: false, error: String(error), logs: readLogs(context) };
   }
 }
 
+function readLogs(context: vm.Context): string[] {
+  return JSON.parse(vm.runInContext("JSON.stringify(__logs ?? [])", context)) as string[];
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<T>((_, reject) =>
-      setTimeout(() => reject(new Error(`execution timed out after ${ms}ms`)), ms),
-    ),
-  ]);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }

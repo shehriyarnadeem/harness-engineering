@@ -1,9 +1,5 @@
-import { openai } from "@ai-sdk/openai";
+import Anthropic from "@anthropic-ai/sdk";
 
-// The one place the model is configured.
-//   - cheaper for a workshop → a "-mini" / "-nano" variant (e.g. "gpt-5-mini")
-//   - this default            → "gpt-5.5"
-//
-// The provider reads OPENAI_API_KEY from the environment at request time
-// (the server loads it from .dev.vars on startup).
-export const model = openai("gpt-5.5");
+// One client for the whole app. Reads ANTHROPIC_API_KEY from the environment.
+export const client = new Anthropic();
+export const MODEL = "claude-sonnet-5-5";

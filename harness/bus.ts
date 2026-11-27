@@ -1,15 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { db, eventLog } from "./db";
-import type { AgentEvent, EventInput } from "@shared/events";
+import { EventType, type AgentEvent, type EventInput } from "@shared/events";
+import { saveEvent, loadEvents, clearEvents } from "./db";
 
-// The harness event bus. Two jobs now:
-//   1. DURABLY persist every event to Postgres (so the timeline survives a crash)
-//   2. broadcast it live to any connected inspector
-//
-// `emit` is async now — we write to the database before we hand the event out.
+
+// In-memory event bus. Restart the server and the log is gone (Chapter 2 fixes this).
 
 type Listener = (event: AgentEvent) => void;
 const listeners = new Set<Listener>();
+const log: AgentEvent[] = [];
 
 export function subscribe(listener: Listener): () => void {
   listeners.add(listener);
@@ -18,12 +16,9 @@ export function subscribe(listener: Listener): () => void {
 
 export async function emit(input: EventInput): Promise<void> {
   const event: AgentEvent = { ...input, id: randomUUID(), ts: Date.now() };
-  await db.insert(eventLog).values({ data: event }); // durable, ordered by `seq`
-  for (const listener of listeners) listener(event); // live
+  if (event.type !== EventType.ModelDelta) await saveEvent(event);
+  for (const listener of listeners) listener(event);
 }
 
-// The full timeline so far, in order — read back from Postgres on every connect.
-export async function history(): Promise<AgentEvent[]> {
-  const rows = await db.select().from(eventLog).orderBy(eventLog.seq);
-  return rows.map((row) => row.data);
-}
+export const history = loadEvents;
+export const clearHistory = clearEvents;

@@ -1,231 +1,116 @@
 import { DBOS } from "@dbos-inc/dbos-sdk";
-import { streamText } from "ai";
-import type { ModelMessage, JSONValue, ToolSet } from "ai";
-import { EventType } from "@shared/events";
-import { emit } from "./bus";
-import { model } from "./model";
-import { runTool } from "./tools";
-import { triageAgent, agents } from "./agents";
-import {
-  buildContext,
-  summarize,
-  estimateTokens,
-  MAX_CONTEXT_TOKENS,
-  KEEP_CONTEXT_TOKENS,
-} from "./memory";
+import type Anthropic from "@anthropic-ai/sdk";
+import { EventType, type Emit, type EventInput } from "@shared/events";
+import { client, MODEL } from "./model";
+import { runTool, toAnthropicTools } from "./tools";
+import type { Agent } from "./agent";
 
-const MAX_STEPS = 30;
+const MAX_STEPS = 10;
+const MAX_TOKENS = 4096;
 
-// Tools that require a human's go-ahead before they run. (Just the irreversible
-// one for now — the billing agent's refund.)
-const NEEDS_APPROVAL = new Set(["issueRefund"]);
-const APPROVAL_TIMEOUT_S = 86_400; // up to a day — a human approval is an unbounded wait
+// Turn one agent into a DURABLE workflow. Call this before DBOS.launch().
+export function createAgentWorkflow(agent: Agent, emit: Emit) {
+  // Emit an event as a durable step, so a replay after a crash doesn't emit it twice.
+  const record = (event: EventInput) =>
+    DBOS.runStep(async () => { await emit(event); }, { name: event.type });
 
-type ToolCall = { toolCallId: string; toolName: string; input: Record<string, unknown> };
-type Turn = { text: string; toolCalls: ToolCall[]; responseMessages: ModelMessage[] };
+  async function agentWorkflow(input: string): Promise<void> {
+    const workflowId = DBOS.workflowID ?? "unknown";
+    await record({ type: EventType.WorkflowStarted, workflowId, input });
 
-// One model turn over the hydrated context, using the CURRENT agent's tools.
-async function modelTurn(
-  workflowId: string,
-  context: ModelMessage[],
-  agentTools: ToolSet,
-): Promise<Turn> {
-  const result = streamText({ model, messages: context, tools: agentTools });
+    // Still a plain array, but now it's REBUILT on recovery from the saved step results.
+    const messages: Anthropic.MessageParam[] = [{ role: "user", content: input }];
 
-  for await (const part of result.fullStream) {
-    if (part.type === "text-delta") {
-      await emit({ type: EventType.ModelDelta, workflowId, text: part.text });
-    }
-  }
-
-  const rawCalls = await result.toolCalls;
-  return {
-    text: await result.text,
-    toolCalls: rawCalls.map((c) => ({
-      toolCallId: c.toolCallId,
-      toolName: c.toolName,
-      input: c.input as Record<string, unknown>,
-    })),
-    responseMessages: (await result.response).messages,
-  };
-}
-
-// Execute one tool. Run as a DBOS step so its side effect runs exactly once.
-async function toolStep(workflowId: string, call: ToolCall): Promise<Record<string, unknown>> {
-  await emit({
-    type: EventType.ToolRequested,
-    workflowId,
-    toolCallId: call.toolCallId,
-    name: call.toolName,
-    args: call.input,
-  });
-  const output = await runTool(call.toolName, call.input);
-  await emit({
-    type: EventType.ToolCompleted,
-    workflowId,
-    toolCallId: call.toolCallId,
-    result: output,
-  });
-  return output;
-}
-
-function toolResultMessage(call: ToolCall, value: JSONValue): ModelMessage {
-  return {
-    role: "tool",
-    content: [
-      { type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "json", value } },
-    ],
-  };
-}
-
-// THE DURABLE AGENT LOOP — now a general RUNTIME that runs any agent.
-//
-// The loop is identical to before, with two additions:
-//   · it runs the CURRENT agent's prompt + tools (start: triage)
-//   · the `handoff` tool isn't executed — the harness intercepts it and SWITCHES
-//     the running agent, keeping the conversation. Control transfers laterally.
-//
-// `currentAgent` is rebuilt deterministically on recovery (the handoff is a
-// consequence of a cached model decision), so this composes with durability.
-async function agentWorkflow(input: string): Promise<string> {
-  const workflowId = DBOS.workflowID ?? "unknown";
-  await DBOS.runStep(
-    () => emit({ type: EventType.WorkflowStarted, workflowId, input }),
-    { name: "started" },
-  );
-
-  let currentAgent = triageAgent;
-  const turns: ModelMessage[][] = [];
-  let summary = "";
-
-  let step = 0;
-  while (step < MAX_STEPS) {
-    // 1. Compact old turns once the window is over budget.
-    if (estimateTokens(turns.flat()) > MAX_CONTEXT_TOKENS) {
-      const old: ModelMessage[][] = [];
-      while (turns.length > 1 && estimateTokens(turns.flat()) > KEEP_CONTEXT_TOKENS) {
-        const oldest = turns.shift();
-        if (oldest) old.push(oldest);
-      }
-      if (old.length > 0) {
-        summary = await DBOS.runStep(() => summarize(old, summary), { name: `summarize-${step}` });
-        const contextTokens = estimateTokens(
-          buildContext(currentAgent.systemPrompt, input, summary, turns),
+    try {
+      for (let step = 0; step < MAX_STEPS; step++) {
+        // 1. Ask Claude. Durable step: after a crash, the saved reply is reused, not re-requested.
+        const reply = await DBOS.runStep(
+          () => askClaude(agent, messages, (text) => emit({ type: EventType.ModelDelta, workflowId, text })),
+          { name: `model-${step}` },
         );
-        await DBOS.runStep(
-          () =>
-            emit({
-              type: EventType.MemoryCompacted,
-              workflowId,
-              summarizedTurns: old.length,
-              contextTokens,
-              summary,
-            }),
-          { name: `compacted-${step}` },
-        );
-      }
-    }
+        messages.push({ role: "assistant", content: reply.content });
 
-    // 2 + 3. Hydrate the CURRENT agent's context and run one turn over it.
-    const context = buildContext(currentAgent.systemPrompt, input, summary, turns);
-    const turn = await DBOS.runStep(() => modelTurn(workflowId, context, currentAgent.tools), {
-      name: `model-${step}`,
-    });
-
-    const turnMessages: ModelMessage[] = [...turn.responseMessages];
-
-    if (turn.toolCalls.length === 0) {
-      await DBOS.runStep(
-        () => emit({ type: EventType.ModelCompleted, workflowId, text: turn.text }),
-        { name: `model-done-${step}` },
-      );
-      await DBOS.runStep(
-        () => emit({ type: EventType.WorkflowCompleted, workflowId, output: turn.text }),
-        { name: "completed" },
-      );
-      return turn.text;
-    }
-
-    for (const call of turn.toolCalls) {
-      if (call.toolName === "handoff") {
-        // The harness intercepts handoff: switch the running agent, don't run a tool.
-        const to = String(call.input.to ?? "");
-        const reason = String(call.input.reason ?? "");
-        const from = currentAgent.name;
-        await DBOS.runStep(
-          () => emit({ type: EventType.AgentHandoff, workflowId, from, to, reason }),
-          { name: `handoff-${call.toolCallId}` },
-        );
-        currentAgent = agents[to] ?? currentAgent;
-        turnMessages.push(
-          toolResultMessage(call, {
-            ok: true,
-            message: `You are now the ${to} specialist. Take over and FINISH the task by calling the tools you need — do the work, don't just acknowledge the handoff.`,
-          }),
-        );
-      } else if (NEEDS_APPROVAL.has(call.toolName)) {
-        // HUMAN-IN-THE-LOOP. Ask, then SUSPEND the (durable) workflow until a
-        // human decides. recv() can wait minutes or days — and because the
-        // workflow is durable, the process can crash and resume right here.
-        await DBOS.runStep(
-          () =>
-            emit({
-              type: EventType.ApprovalRequested,
-              workflowId,
-              toolCallId: call.toolCallId,
-              action: call.toolName,
-              args: call.input,
-            }),
-          { name: `approval-req-${call.toolCallId}` },
-        );
-
-        const decision = await DBOS.recv<{ approved: boolean }>("approval", APPROVAL_TIMEOUT_S);
-        const approved = decision?.approved ?? false;
-
-        await DBOS.runStep(
-          () =>
-            emit({ type: EventType.ApprovalResolved, workflowId, toolCallId: call.toolCallId, approved }),
-          { name: `approval-res-${call.toolCallId}` },
-        );
-
-        if (approved) {
-          const output = await DBOS.runStep(() => toolStep(workflowId, call), {
-            name: `tool-${call.toolCallId}`,
-          });
-          turnMessages.push(toolResultMessage(call, output as JSONValue));
-        } else {
-          turnMessages.push(
-            toolResultMessage(call, {
-              approved: false,
-              message:
-                "A human did NOT approve this action. Do not retry — tell the customer it needs manual review.",
-            }),
-          );
+        // 2. Done? Report the final answer.
+        if (reply.stop_reason === "end_turn") {
+          const output = textOf(reply);
+          await record({ type: EventType.ModelCompleted, workflowId, text: output });
+          await record({ type: EventType.WorkflowCompleted, workflowId, output });
+          return;
         }
-      } else {
-        const output = await DBOS.runStep(() => toolStep(workflowId, call), {
-          name: `tool-${call.toolCallId}`,
-        });
-        turnMessages.push(toolResultMessage(call, output as JSONValue));
-      }
-    }
+        if (reply.stop_reason !== "tool_use") {
+          throw new Error(`Stopped early: ${reply.stop_reason}`);
+        }
 
-    turns.push(turnMessages);
-    step++;
+        // 3. Run the tools Claude asked for, and send the results back.
+        const results = await runToolCalls(agent, reply, workflowId, record);
+        messages.push({ role: "user", content: results });
+      }
+      throw new Error(`Hit the ${MAX_STEPS}-step limit without finishing.`);
+    } catch (error) {
+      await record({ type: EventType.WorkflowFailed, workflowId, error: String(error) });
+    }
   }
 
-  await DBOS.runStep(
-    () =>
-      emit({
-        type: EventType.WorkflowFailed,
-        workflowId,
-        error: `Hit the ${MAX_STEPS}-step limit without finishing.`,
-      }),
-    { name: "failed" },
-  );
-  return "";
+  return DBOS.registerWorkflow(agentWorkflow, { name: `agent-${agent.name}` });
 }
 
-export const runAgentWorkflow = DBOS.registerWorkflow(agentWorkflow, {
-  name: "agentWorkflow",
-});
+// One turn: stream Claude's reply, forwarding text as it arrives.
+async function askClaude(
+  agent: Agent,
+  messages: Anthropic.MessageParam[],
+  onText: (text: string) => void,
+): Promise<Anthropic.Message> {
+  const stream = client.messages.stream({
+    model: MODEL,
+    max_tokens: MAX_TOKENS,
+    system: agent.systemPrompt,
+    messages,
+    tools: toAnthropicTools(agent.tools),
+  });
+  stream.on("text", onText);
+  return stream.finalMessage();
+}
+
+// Every tool call is its own durable step: once it finishes, it never runs again.
+async function runToolCalls(
+  agent: Agent,
+  reply: Anthropic.Message,
+  workflowId: string,
+  record: (event: EventInput) => Promise<void>,
+): Promise<Anthropic.ToolResultBlockParam[]> {
+  const results: Anthropic.ToolResultBlockParam[] = [];
+
+  for (const block of reply.content) {
+    if (block.type !== "tool_use") continue;
+    await record({ type: EventType.ToolRequested, workflowId, toolCallId: block.id, name: block.name, args: block.input });
+
+    try {
+      const output = await DBOS.runStep(() => runTool(agent.tools, block.name, block.input), {
+        name: `tool-${block.name}`,
+      });
+      crashIfRequested(block.name);
+      await record({ type: EventType.ToolCompleted, workflowId, toolCallId: block.id, result: output });
+      results.push({ type: "tool_result", tool_use_id: block.id, content: JSON.stringify(output) });
+    } catch (error) {
+      await record({ type: EventType.ToolFailed, workflowId, toolCallId: block.id, error: String(error) });
+      results.push({ type: "tool_result", tool_use_id: block.id, content: String(error), is_error: true });
+    }
+  }
+
+  return results;
+}
+
+function textOf(message: Anthropic.Message): string {
+  return message.content
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("");
+}
+
+// Fault injection for drills: CRASH_AFTER_TOOL=rollbackDeploy kills the process right after that tool's step is saved.
+function crashIfRequested(toolName: string): void {
+  if (process.env.CRASH_AFTER_TOOL === toolName) {
+    console.error(`\nSIMULATED CRASH right after ${toolName}`);
+    process.exit(1);
+  }
+}
