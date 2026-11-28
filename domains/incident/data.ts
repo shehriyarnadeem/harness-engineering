@@ -10,7 +10,7 @@ export type Deploy = {
 };
 export type MetricPoint = { ts: string; value: number };
 
-export const LOGS: LogLine[] = [
+const BASE_LOGS: LogLine[] = [
   { ts: "2026-11-08T13:55:12Z", level: "info", service: "checkout-api", message: "POST /checkout 200 120ms" },
   { ts: "2026-11-08T13:58:30Z", level: "info", service: "checkout-api", message: "deploy d-231 (v2.31) rolling out" },
   { ts: "2026-11-08T13:59:02Z", level: "info", service: "checkout-api", message: "db pool initialized size=5" },
@@ -20,6 +20,16 @@ export const LOGS: LogLine[] = [
   { ts: "2026-11-08T14:02:14Z", level: "error", service: "checkout-api", message: "connection pool exhausted (size=5 waiting=31)" },
   { ts: "2026-11-08T14:03:40Z", level: "error", service: "checkout-api", message: "POST /checkout 503 timeout acquiring connection from pool" },
 ];
+
+// A log storm: during real incidents the same error repeats hundreds of times.
+const LOG_STORM: LogLine[] = Array.from({ length: 150 }, (_, i) => ({
+  ts: new Date(Date.parse("2026-11-08T14:02:20Z") + i * 1000).toISOString(),
+  level: "error",
+  service: "checkout-api",
+  message: `POST /checkout 503 timeout acquiring connection from pool (request_id=req-${10000 + i})`,
+}));
+
+export const LOGS: LogLine[] = [...BASE_LOGS, ...LOG_STORM];
 
 export const DEPLOYS: Deploy[] = [
   {

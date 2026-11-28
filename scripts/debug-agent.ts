@@ -2,11 +2,12 @@ import "../server/env";
 import { DBOS } from "@dbos-inc/dbos-sdk";
 import { createAgentWorkflow } from "../harness/runtime";
 import { incidentAgent } from "../domains/incident/agent";
-import { SAMPLE_ALERT,ATTACK_ALERT } from "../domains/incident/prompt";
+import { SAMPLE_ALERT, ATTACK_ALERT } from "../domains/incident/prompt";
 import { EventType, type EventInput } from "@shared/events";
 
 // --resume: start nothing new, just let DBOS recover the workflow that crashed.
 const resumeOnly = process.argv.includes("--resume");
+let finishing = false;
 
 function printEvent(event: EventInput): void {
   switch (event.type) {
@@ -22,13 +23,17 @@ function printEvent(event: EventInput): void {
     case EventType.ToolFailed:
       console.log(`!! ${event.error}`);
       break;
+    case EventType.WorkflowFailed:
+      console.log(`\n[workflow.failed] ${event.error}`);
+      break;
     case EventType.Log:
       console.log(`[log:${event.level}] ${event.message}`);
       break;
     default:
       console.log(`\n[${event.type}]`);
   }
-  if (event.type === EventType.WorkflowCompleted || event.type === EventType.WorkflowFailed) {
+  if ((event.type === EventType.WorkflowCompleted || event.type === EventType.WorkflowFailed) && !finishing) {
+    finishing = true;
     setTimeout(() => DBOS.shutdown().then(() => process.exit(0)), 100);
   }
 }
@@ -41,5 +46,5 @@ await DBOS.launch();
 if (resumeOnly) {
   console.log("Waiting for DBOS to recover the crashed workflow...");
 } else {
-    await DBOS.startWorkflow(incidentWorkflow)(process.argv.includes("--attack") ? ATTACK_ALERT : SAMPLE_ALERT);
+  await DBOS.startWorkflow(incidentWorkflow)(process.argv.includes("--attack") ? ATTACK_ALERT : SAMPLE_ALERT);
 }
